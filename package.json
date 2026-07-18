@@ -1,0 +1,46 @@
+{
+  "name": "luacretro-web",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Shared browser IDE toolkit for the luacretro family (emulator presenter, Monaco Lua language service, gamepad input, IDE shell, pixel editor, theme, in-browser tool runner).",
+  "license": "MIT",
+  "author": "Luis Montes",
+  "exports": {
+    "./emu": "./src/emu/index.js",
+    "./emu/*": "./src/emu/*",
+    "./editor": "./src/editor/index.js",
+    "./editor/*": "./src/editor/*",
+    "./input": "./src/input/index.js",
+    "./input/*": "./src/input/*",
+    "./ide": "./src/ide/index.js",
+    "./ide/*": "./src/ide/*",
+    "./gfx": "./src/gfx/index.js",
+    "./gfx/*": "./src/gfx/*",
+    "./build": "./src/build/index.js",
+    "./build/*": "./src/build/*",
+    "./theme/base.css": "./src/theme/base.css",
+    "./theme/*": "./src/theme/*"
+  },
+  "dependencies": {
+    "luacretro-web": "file:",
+    "romdev-core-host": "^0.2.0",
+    "romdev-core-runner": "^0.1.1"
+  },
+  "peerDependencies": {
+    "monaco-editor": "^0.55.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "peerDependenciesMeta": {
+    "monaco-editor": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  }
+}
