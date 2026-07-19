@@ -14,7 +14,7 @@ import {
   colorHex, hexColor, floodFill, drawLine, drawRect,
   drawSheetInto, copyRegion, regionCanvas, stampRegion,
 } from "./paint.js";
-import { normalizeSurface, cellAt, drawGuides } from "./surface.js";
+import { normalizeSurface, cellAt, drawGuides, checkCellBudget } from "./surface.js";
 
 // drawing tools: id -> label + tooltip
 const TOOLS = [
@@ -26,6 +26,9 @@ const TOOLS = [
   { id: "dropper", label: "💧", tip: "Eyedropper (pick a color from the sheet)" },
   { id: "select", label: "⬚", tip: "Select (drag a box; Ctrl+C copy, Ctrl+X cut, Ctrl+V paste, Del clears)" },
 ];
+
+/** stable default: a literal [] would be a new array identity each render */
+const EMPTY_SHARED = [];
 
 /**
  * @param {object} props
@@ -41,17 +44,26 @@ const TOOLS = [
  * @param {string} [props.message]     transient status from the host IDE
  * @param {() => void} [props.onNew]   create a blank sheet when there is none
  * @param {React.ReactNode} [props.extraTools]  IDE-specific toolbar items
+ * @param {number[]} [props.sharedColors]  colors that are GLOBAL rather than
+ *   per-cell (the C64's shared backdrop), so they never consume a cell's
+ *   color budget. Only meaningful with surface.colorRules.
  */
 export function PixelEditor({
   sheet, onChange, surface: rawSurface,
   onImport, onExport, importLabel = "import", exportLabel = "export .png",
-  message, onNew, extraTools,
+  message, onNew, extraTools, sharedColors = EMPTY_SHARED,
 }) {
   const surface = useMemo(() => normalizeSurface(rawSurface || {}), [rawSurface]);
+  // Horizontal zoom is SEPARATE from vertical: consoles with non-square pixels
+  // (fatPixel > 1, e.g. the C64's 2:1 multicolor mode) must be drawn wide or the
+  // artist is composing at a shape the hardware will never show. Every
+  // screen-space x — canvas width, overlay, hit-testing, selection, paste ghost
+  // — goes through zoomX; every y through zoom.
   const canvasRef = useRef(null);
   const overlayRef = useRef(null);
   const rootRef = useRef(null);
   const [zoom, setZoom] = useState(4);
+  const zoomX = zoom * surface.fatPixel;
   const [tool, setTool] = useState("pencil");
   const [color, setColor] = useState(0xffffffff >>> 0);
   const [showGrid, setShowGrid] = useState(true);
@@ -99,46 +111,57 @@ export function PixelEditor({
   useEffect(() => {
     const ctx = overlayRef.current?.getContext("2d");
     if (!ctx || !sheet) return;
-    drawGuides(ctx, sheet, zoom, surface, showGrid);
+    drawGuides(ctx, sheet, zoom, surface, showGrid, zoomX);
     if (pasting && clipCanvas.current) {
       ctx.save();
       ctx.imageSmoothingEnabled = false;
       ctx.globalAlpha = 0.7;
-      ctx.drawImage(clipCanvas.current, pasting.x * zoom, pasting.y * zoom,
-        clipCanvas.current.width * zoom, clipCanvas.current.height * zoom);
+      ctx.drawImage(clipCanvas.current, pasting.x * zoomX, pasting.y * zoom,
+        clipCanvas.current.width * zoomX, clipCanvas.current.height * zoom);
       ctx.globalAlpha = 1;
       ctx.strokeStyle = "rgba(120,255,160,0.9)";
       ctx.setLineDash([4, 3]);
-      ctx.strokeRect(pasting.x * zoom + 0.5, pasting.y * zoom + 0.5,
-        clipCanvas.current.width * zoom, clipCanvas.current.height * zoom);
+      ctx.strokeRect(pasting.x * zoomX + 0.5, pasting.y * zoom + 0.5,
+        clipCanvas.current.width * zoomX, clipCanvas.current.height * zoom);
       ctx.restore();
     } else if (sel) {
       ctx.save();
       ctx.strokeStyle = "rgba(255,255,255,0.95)";
       ctx.setLineDash([4, 3]);
-      ctx.strokeRect(sel.x0 * zoom + 0.5, sel.y0 * zoom + 0.5,
-        (sel.x1 - sel.x0 + 1) * zoom, (sel.y1 - sel.y0 + 1) * zoom);
+      ctx.strokeRect(sel.x0 * zoomX + 0.5, sel.y0 * zoom + 0.5,
+        (sel.x1 - sel.x0 + 1) * zoomX, (sel.y1 - sel.y0 + 1) * zoom);
       ctx.restore();
     }
-  }, [sheet, zoom, showGrid, sel, pasting, surface]);
+  }, [sheet, zoom, zoomX, showGrid, sel, pasting, surface]);
 
   const pixelAt = useCallback((e) => {
     const rect = canvasRef.current.getBoundingClientRect();
-    const x = Math.floor((e.clientX - rect.left) / zoom);
+    const x = Math.floor((e.clientX - rect.left) / zoomX);
     const y = Math.floor((e.clientY - rect.top) / zoom);
     if (!sheet || x < 0 || y < 0 || x >= sheet.width || y >= sheet.height) return null;
     return { x, y };
-  }, [zoom, sheet]);
+  }, [zoomX, zoom, sheet]);
 
-  // painting with a NEW color only when there's palette room
-  const canUse = useCallback((c) => {
+  // painting with a NEW color only when there's palette room.
+  //
+  // Two different budgets, and a console uses one or the other:
+  //  - colorRules: a PER-CELL limit (attribute clash). Checked against the cell
+  //    under the cursor, so it needs the paint position.
+  //  - maxColors: a whole-sheet limit, for consoles with one shared palette.
+  const canUse = useCallback((c, at) => {
+    if (surface.colorRules) {
+      if (!at || !sheet) return true;
+      const why = checkCellBudget(surface, sheet, at.x, at.y, c === TRANSPARENT ? 0 : c, sharedColors);
+      if (why) { flash(why); return false; }
+      return true;
+    }
     if (c === TRANSPARENT || palette.includes(c)) return true;
     if (palette.length >= MAX_COLORS) {
       flash(`palette full (${MAX_COLORS} opaque colors max) — reuse an existing color`);
       return false;
     }
     return true;
-  }, [palette, MAX_COLORS, flash]);
+  }, [palette, MAX_COLORS, flash, surface, sheet, sharedColors]);
 
   const normSel = (a, b) => ({
     x0: Math.min(a.x, b.x), y0: Math.min(a.y, b.y),
@@ -205,7 +228,7 @@ export function PixelEditor({
       return;
     }
     const paint = tool === "eraser" ? TRANSPARENT : color;
-    if (!canUse(paint)) return;
+    if (!canUse(paint, p)) return;
     snapshot();
     const img = cloneSheet(sheet);
     if (tool === "pencil" || tool === "eraser") {
@@ -323,21 +346,23 @@ export function PixelEditor({
 
       <div className="sprite-body">
         <div className="sprite-canvas-wrap">
-          <div className="sprite-canvas-stack" style={{ width: sheet.width * zoom, height: sheet.height * zoom }}>
+          <div className="sprite-canvas-stack" style={{ width: sheet.width * zoomX, height: sheet.height * zoom }}>
+            {/* the backing store stays 1:1 with the sheet; CSS stretches it to
+                zoomX so fat pixels are a DISPLAY transform, never stored data */}
             <canvas ref={canvasRef} className="sprite-canvas"
               width={sheet.width} height={sheet.height}
-              style={{ width: sheet.width * zoom, height: sheet.height * zoom }}
+              style={{ width: sheet.width * zoomX, height: sheet.height * zoom }}
               onMouseDown={onDown} onMouseMove={onMove} onMouseLeave={() => setHover(null)} />
             <canvas ref={overlayRef} className="sprite-overlay"
-              width={sheet.width * zoom} height={sheet.height * zoom}
-              style={{ width: sheet.width * zoom, height: sheet.height * zoom }} />
+              width={sheet.width * zoomX} height={sheet.height * zoom}
+              style={{ width: sheet.width * zoomX, height: sheet.height * zoom }} />
           </div>
           <div className="sprite-readout">
             {hover
               ? <span>x {hover.x} y {hover.y} · spr({hover.cell})</span>
               : <span className="dim">
                   {sheet.width}×{sheet.height} · {surface.cellLabel}, spr(0) top-left ·{" "}
-                  {MAX_COLORS} colors + transparent
+                  {surface.colorRules?.note ?? `${MAX_COLORS} colors + transparent`}
                 </span>}
           </div>
         </div>

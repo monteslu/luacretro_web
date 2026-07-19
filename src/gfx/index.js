@@ -5,5 +5,5 @@
 // hooks, because every console persists its sheet differently.
 
 export { PixelEditor, default as default } from "./PixelEditor.jsx";
-export { normalizeSurface, defaultGrids, cellAt, drawGuides } from "./surface.js";
+export { normalizeSurface, defaultGrids, cellAt, drawGuides, cellColors, checkCellBudget } from "./surface.js";
 export * from "./paint.js";
