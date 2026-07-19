@@ -197,6 +197,13 @@ function calleeAtCursor(model, position, memberNs) {
   return { callee: m[1], activeParameter: commas };
 }
 
+// Registration is tracked OUTSIDE the monaco object. An IDE that imports the
+// editor core as a namespace (`import * as monaco from
+// "monaco-editor/esm/vs/editor/editor.api"`) gets a frozen Module object, and
+// stashing a marker property on it throws "Cannot assign to property of [object
+// Module]".
+const registered = new WeakMap();
+
 /**
  * Register the luacretro Lua language layer on a Monaco instance: completions,
  * signature help, and hover, all derived from one SDK manifest.
@@ -208,7 +215,8 @@ function calleeAtCursor(model, position, memberNs) {
  * @returns {{ dispose: () => void }}
  */
 export function registerLuaLanguage(monaco, opts) {
-  if (monaco.__luacretroLua) return monaco.__luacretroLua;
+  const prior = registered.get(monaco);
+  if (prior) return prior;
 
   const { members, memberNs } = opts;
   const items = topLevelItems(monaco, opts);
@@ -284,8 +292,13 @@ export function registerLuaLanguage(monaco, opts) {
     },
   }));
 
-  const handle = { dispose() { for (const d of disposables) d.dispose(); monaco.__luacretroLua = null; } };
-  monaco.__luacretroLua = handle;
+  const handle = {
+    dispose() {
+      for (const d of disposables) d.dispose();
+      registered.delete(monaco);
+    },
+  };
+  registered.set(monaco, handle);
   return handle;
 }
 
