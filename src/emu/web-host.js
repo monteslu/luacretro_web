@@ -20,6 +20,9 @@
 import { LibretroHost } from "romdev-core-host";
 import { decodePixelsInto } from "romdev-core-host/framebuffer.js";
 
+/** RETRO_MEMORY_SAVE_RAM — battery-backed cartridge RAM. */
+const SAVE_RAM_ID = 0;
+
 /** libretro RetroPad ids — the shared vocabulary for every IDE's button maps. */
 export const PAD = {
   B: 0, Y: 1, SELECT: 2, START: 3, UP: 4, DOWN: 5, LEFT: 6, RIGHT: 7,
@@ -53,12 +56,23 @@ export async function fetchCoreFactory(glueUrl, wasmUrl) {
   ]);
   const patched = glueText.replace(/ENVIRONMENT_IS_NODE\s*=\s*true/, "ENVIRONMENT_IS_NODE=false");
   const blobUrl = URL.createObjectURL(new Blob([patched], { type: "text/javascript" }));
+  let rawFactory;
   try {
     const mod = await import(/* @vite-ignore */ blobUrl);
-    return { factory: mod.default, wasmBinary };
+    rawFactory = mod.default;
   } finally {
     URL.revokeObjectURL(blobUrl);
   }
+
+  // Force locateFile. The glue was imported as a BLOB module, so emscripten's
+  // default "resolve <name>.wasm relative to my own URL" runs `new URL(...)`
+  // against a blob: URL and throws before it ever notices we supplied
+  // wasmBinary. core-host builds the factory options itself and doesn't forward
+  // caller opts, so we wrap the factory rather than patch core-host: returning
+  // the filename unchanged keeps findWasmBinary on a valid string, and the
+  // preloaded bytes are what actually get instantiated.
+  const factory = (opts = {}) => rawFactory({ locateFile: (p) => p, ...opts });
+  return { factory, wasmBinary };
 }
 
 /**
@@ -147,6 +161,9 @@ export class WebHost {
     if (status.width) this.fbWidth = status.width;
     if (status.height) this.fbHeight = status.height;
 
+    // Restore battery SRAM before the first frame. writeSram goes through the
+    // raw SAVE_RAM pointer, which is valid immediately even though the core
+    // reports size 0 until the cart saves — see writeSram.
     if (sram && sram.length) this.writeSram(sram);
     return this;
   }
@@ -158,8 +175,22 @@ export class WebHost {
    * directly (`host.mod._retro_run()`) to step frames deterministically with no
    * rAF or audio in the loop. Prefer stepFrames() in app code — this exists so
    * the existing suites keep testing the real core rather than a stub.
+   *
+   * `_retro_run` is wrapped to drain audio after each frame. The old per-IDE
+   * hosts registered their own audio callback, so samples reached the host
+   * DURING retro_run; with core-host owning the callbacks they accumulate in
+   * `state.audioRing` instead and something has to move them. Draining here
+   * keeps a bare `_retro_run()` behaving exactly as it used to — audio observable
+   * per frame — instead of silently producing nothing.
    */
-  get mod() { return this.host ? this.host.mod : null; }
+  get mod() {
+    const mod = this.host ? this.host.mod : null;
+    if (!mod || mod.__luacretroWrapped) return mod;
+    const rawRun = mod._retro_run.bind(mod);
+    mod._retro_run = () => { rawRun(); this._drainAudio(); };
+    mod.__luacretroWrapped = true;
+    return mod;
+  }
 
   // ---- presentation --------------------------------------------------------
 
@@ -303,16 +334,34 @@ export class WebHost {
     try { return this.host.regionSize("save_ram") || 0; } catch { return 0; }
   }
 
+  /** Battery SRAM as the core currently holds it (empty until the cart saves). */
   readSram() {
-    const size = this.sramSize();
-    if (!this.host || !size) return new Uint8Array(0);
-    try { return this.host.readMemory("save_ram", 0, size); } catch { return new Uint8Array(0); }
+    const mod = this.host?.mod;
+    if (!mod) return new Uint8Array(0);
+    const ptr = mod._retro_get_memory_data(SAVE_RAM_ID);
+    const size = mod._retro_get_memory_size(SAVE_RAM_ID);
+    if (!ptr || !size) return new Uint8Array(0);
+    return mod.HEAPU8.slice(ptr, ptr + size);
   }
 
+  /**
+   * Restore battery SRAM.
+   *
+   * Deliberately goes through the raw SAVE_RAM pointer rather than core-host's
+   * writeMemory. gpgx reports memory_size(SAVE_RAM)=0 until the cart's own save
+   * code has run, while the buffer itself is allocated and its POINTER is valid
+   * from the moment the game loads. writeMemory bounds-checks against that
+   * reported size, so a pre-run restore would be rejected and the save silently
+   * lost — which is exactly the round-trip this backs. The pointer is the
+   * durable fact here; the size is not.
+   */
   writeSram(bytes) {
-    const size = this.sramSize();
-    if (!this.host || !size) return;
-    try { this.host.writeMemory("save_ram", 0, bytes.subarray(0, size)); } catch { /* ignore */ }
+    const mod = this.host?.mod;
+    if (!mod || !bytes || !bytes.length) return;
+    const ptr = mod._retro_get_memory_data(SAVE_RAM_ID);
+    if (!ptr) return;
+    const size = mod._retro_get_memory_size(SAVE_RAM_ID) || bytes.length;
+    mod.HEAPU8.set(bytes.subarray(0, size), ptr);
   }
 
   // ---- audio ---------------------------------------------------------------
@@ -353,9 +402,12 @@ export class WebHost {
   _drainAudio() {
     const ring = this.host?.state?.audioRing;
     if (!ring || !ring.length) return;
-    if (this._audioCtx) {
-      for (const chunk of ring) this._pushAudio(chunk, chunk.length >> 1);
-    }
+    // Always hand every chunk to _pushAudio, even with no AudioContext yet
+    // (audio stays locked until the first user gesture). _pushAudio no-ops on
+    // the ring in that case, but it is the ONE place core output passes
+    // through, which is what callers tap to observe what the core produced.
+    for (const chunk of ring) this._pushAudio(chunk, chunk.length >> 1);
+    // Always clear, context or not, so the core-host ring cannot grow unbounded.
     ring.length = 0;
   }
 
