@@ -1,6 +1,5 @@
 {
   "name": "luacretro-web",
-  "private": true,
   "type": "module",
   "version": "0.1.0",
   "description": "Shared browser IDE toolkit for the luacretro family (emulator presenter, Monaco Lua language service, gamepad input, IDE shell, pixel editor, theme, in-browser tool runner).",
@@ -41,5 +40,12 @@
     "react-dom": {
       "optional": true
     }
-  }
+  },
+  "scripts": {
+    "prepublishOnly": "echo \"luacretro-web is consumed as a git dependency; it is intentionally not published to npm\" && exit 1"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ]
 }
