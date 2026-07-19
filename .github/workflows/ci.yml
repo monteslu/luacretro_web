@@ -1,0 +1,50 @@
+# CI for the shared library. It ships raw JSX with no build step and is
+# consumed as a GIT DEPENDENCY (never published to npm), so the things worth
+# verifying are: every module parses, the exports map points at files that
+# exist, and the package is installable the way the IDEs actually install it.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: every exports target exists
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = require("./package.json");
+            let bad = 0;
+            for (const [key, val] of Object.entries(p.exports || {})) {
+              if (val.includes("*")) continue;              // wildcards checked by the parse pass
+              if (!fs.existsSync(val)) { console.error("missing exports target: " + key + " -> " + val); bad++; }
+            }
+            if (bad) process.exit(1);
+            console.log("all exports targets exist");
+          '
+
+      - name: every module parses
+        run: |
+          npm i -D esbuild@0.25.0 --no-save
+          npx esbuild src/**/*.js src/**/*.jsx --loader:.js=jsx --loader:.jsx=jsx \
+            --bundle=false --outdir=/tmp/parsecheck --log-level=warning
+          echo "all modules parse"
+
+      - name: installable as a git dependency
+        # "private": true would silently break this (npm installs an EMPTY dir),
+        # which is exactly how a fresh IDE clone broke once. Guard it.
+        run: |
+          node -e '
+            const p = require("./package.json");
+            if (p.private) { console.error("private:true breaks git-dependency installs"); process.exit(1); }
+            if (!p.scripts || !p.scripts.prepublishOnly) { console.error("missing prepublishOnly npm-publish guard"); process.exit(1); }
+            console.log("git-installable, and npm publish is guarded");
+          '
